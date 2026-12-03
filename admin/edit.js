@@ -126,11 +126,11 @@ class GitHub {
     this.repo = repo; // { owner, name, branch }
   }
 
-  async send(method, path, { query, body } = {}) {
+  async send(method, path, { query, body, anonymous } = {}) {
     const url = new URL(API + path);
     for (const [k, v] of Object.entries(query ?? {})) url.searchParams.set(k, v);
     const headers = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
-    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    if (this.token && !anonymous) headers.Authorization = `Bearer ${this.token}`;
     if (body) headers["Content-Type"] = "application/json";
     let res;
     try {
@@ -150,7 +150,10 @@ class GitHub {
         if (res.headers.get("x-ratelimit-remaining") === "0") {
           throw new AdminError("GitHub cere o pauză (prea multe cereri). Mai încearcă peste câteva minute.");
         }
-        throw new AdminError("Cheia nu are voie să schimbe site-ul. La crearea ei trebuie aleasă permisiunea „Contents: Read and write” pentru repo-ul site-ului.", "auth");
+        throw Object.assign(
+          new AdminError("Cheia nu are voie să schimbe site-ul. La crearea ei trebuie aleasă permisiunea „Contents: Read and write” pentru repo-ul site-ului.", "auth"),
+          { status: 403 },
+        );
       case 404:
         throw new AdminError(`Nu găsesc site-ul pe GitHub (${detail || "repo sau fișier lipsă"}). Verifică dacă cheia are acces la repo-ul lui.`, "missing");
       case 409:
@@ -210,13 +213,29 @@ class GitHub {
     return list.map((c) => ({ sha: c.sha, message: c.commit.message.split("\n")[0], date: new Date(c.commit.committer.date) }));
   }
 
-  async runsFor(sha) {
-    return (await this.send("GET", this.path("actions/runs"), { query: { head_sha: sha, per_page: "10" } })).workflow_runs;
+  /**
+   * O cheie fără „Actions: Read” poate salva, dar primește 403 la build-uri: chip-ul
+   * stătea pe „Se trimite pe site…”. Repo-ul site-ului e public, așa că atunci
+   * citesc build-urile fără cheie. O cheie expirată (401) nu se ascunde.
+   */
+  async runs(query) {
+    if (!this.runsWithoutToken) {
+      try {
+        return (await this.send("GET", this.path("actions/runs"), { query })).workflow_runs;
+      } catch (e) {
+        if (e.status !== 403 || !this.token) throw e;
+        this.runsWithoutToken = true;
+      }
+    }
+    return (await this.send("GET", this.path("actions/runs"), { query, anonymous: true })).workflow_runs;
+  }
+
+  runsFor(sha) {
+    return this.runs({ head_sha: sha, per_page: "10" });
   }
 
   async latestRun() {
-    const runs = (await this.send("GET", this.path("actions/runs"), { query: { branch: this.repo.branch, per_page: "1" } })).workflow_runs;
-    return runs[0] ?? null;
+    return (await this.runs({ branch: this.repo.branch, per_page: "1" }))[0] ?? null;
   }
 }
 
@@ -533,6 +552,7 @@ function setDeploy(next) {
     building: "Se publică pe site…",
     live: "Pe site",
     failed: "Publicarea nu a mers",
+    unknown: "Salvat: pe site în ~1 minut",
   };
   chip.hidden = next.state === "idle";
   chip.className = `deploy deploy-${next.state}`;
@@ -545,10 +565,16 @@ function watchDeploy(sha) {
   clearTimeout(deployTimer);
   setDeploy({ state: "waiting" });
   const started = Date.now();
+  // fără să poată citi starea (internet, limita GitHub): „nu știu” după câteva
+  // încercări, nu 10 minute de „Se trimite…” urmate de un fals „nu a mers”
+  let seen = false;
+  let misses = 0;
   const tick = async () => {
-    if (Date.now() - started > 10 * 60_000) return setDeploy({ state: "failed" });
+    if (Date.now() - started > 10 * 60_000) return setDeploy({ state: seen ? "failed" : "unknown" });
     try {
       const runs = await state.backend.runsFor(sha);
+      seen = true;
+      misses = 0;
       const site = DEMO ? "../" : state.schema.liveUrl || "../";
       if (!runs.length) {
         if (Date.now() - started > 2 * 60_000) return setDeploy({ state: "live", url: site });
@@ -560,8 +586,11 @@ function watchDeploy(sha) {
       } else {
         setDeploy({ state: "building", url: runs[0].html_url });
       }
-    } catch {}
-    deployTimer = setTimeout(tick, 5000);
+    } catch {
+      if (++misses >= 4) return setDeploy({ state: "unknown" });
+    }
+    // citit fără cheie: mai rar, GitHub dă doar 60 de cereri pe oră fără cont
+    deployTimer = setTimeout(tick, state.backend.runsWithoutToken ? 15000 : 5000);
   };
   deployTimer = setTimeout(tick, DEMO ? 300 : 4000);
 }

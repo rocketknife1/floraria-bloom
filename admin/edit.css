@@ -221,6 +221,7 @@ code { background: var(--accent-soft); padding: 1px 5px; border-radius: 6px; }
 .deploy-live { background: #e3f5ea; color: var(--ok); }
 .deploy-live::before { content: "✓ "; }
 .deploy-failed { background: #fde7e5; color: var(--danger); }
+.deploy-unknown { background: #eef0f3; color: #4a5160; }
 @keyframes pulse { from { opacity: 0.3; } to { opacity: 1; } }
 
 /* ---- câmpuri ---- */
